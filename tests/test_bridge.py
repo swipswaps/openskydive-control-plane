@@ -44,16 +44,12 @@ class BridgeTests(unittest.TestCase):
         self.assertIn("Python", out)
 
     def test_llama_health_contract(self):
-        # 503 = loading, 200 = ready, 404 = not llama.cpp
         ok, msg = server.describe_llama(True, "HTTP 503")
-        self.assertFalse(ok)
-        self.assertIn("loading", msg)
+        self.assertFalse(ok); self.assertIn("loading", msg)
         ok, msg = server.describe_llama(True, "HTTP 200")
-        self.assertTrue(ok)
-        self.assertIn("ready", msg)
+        self.assertTrue(ok);  self.assertIn("ready", msg)
         ok, msg = server.describe_llama(True, "HTTP 404")
-        self.assertFalse(ok)
-        self.assertIn("NOT llama.cpp", msg)
+        self.assertFalse(ok); self.assertIn("NOT llama.cpp", msg)
 
 
 if __name__ == "__main__":

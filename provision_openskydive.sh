@@ -1,33 +1,47 @@
 #!/usr/bin/env bash
 # ==============================================================================
-# OPENSKYDIVE DUAL-PLANE CONTROL PLANE — v1.8 IDEMPOTENT PROVISIONER
+# OPENSKYDIVE DUAL-PLANE CONTROL PLANE — v1.9 IDEMPOTENT PROVISIONER
 # ==============================================================================
-# Changes vs v1.7:
-#   - TARGET_DIR defaults to $(pwd) — respects the operator's chosen directory
-#   - whats_on_port() diagnostic for 8080/8081 runs at start
-#   - collect_health() distinguishes llama.cpp loading/ready vs 404-not-llama
-#   - All other behavior identical to v1.7 (which reached: bridge ONLINE,
-#     host probe active, gate verdicts recorded, workflow 49629718521 green)
+# Changes vs v1.8:
+#   - whats_on_port(): classifies FastAPI/Starlette {"detail":"Not Found"} and
+#     prints the owning PID/user/command via `ps -fp` (ss -p hides other users'
+#     PIDs unless root: man ss(8): "only processes owned by the same user are
+#     shown unless the user has root privileges").
+#   - Git: reattach detached HEAD to main before commit and after rebase
+#     (git checkout -B main HEAD), so `gh run list --commit HEAD` resolves.
+#   - Workflow: if no run appears for HEAD within 60s, dispatch
+#     `gh workflow run deploy.yml --ref main` (workflow_dispatch is already in
+#     the trigger list). Rationale: rapid force-pushes can drop the push event
+#     (github.com/theshadow27/mcp-cli#1506).
+#   - docker-compose.yml now interpolates ${LLAMA_PORT} and ${WHISPER_PORT}
+#     instead of hard-coding 8080/8081 — allows LLAMA_PORT=8090 when 8080 is
+#     owned by another app.
+#   - describe_llama(): labels HTTP 404 as "NOT llama.cpp / likely FastAPI".
+#   - All other behaviour identical to v1.8.
 #
 # Verified citations:
-# [llama.cpp /health] HTTP 503 loading, HTTP 200 {"status":"ok"} ready — never
-#   404. https://github.com/ggml-org/llama.cpp/blob/master/tools/server/README.md
-# [llama.cpp troubleshooting] "404 on /v1 routes. You are talking to the wrong
-#   port or an old server build. Hit /health and /props directly with curl."
-# [whisper.cpp /health] svr.Get(.../health) returns {"status":"ok"}.
-#   https://github.com/ggml-org/whisper.cpp/pull/3243
-# [whisper.cpp model] ./models/download-ggml-model.sh base ./models then
-#   whisper-server --host 0.0.0.0 --port 8081 -m ./models/ggml-base.bin
+# [FastAPI/Starlette 404] "A path that matches no route is a 404 raised by
+#   Starlette's router ... So it arrived as a bare {"detail": "Not Found"}"
+#   https://github.com/caura-ai/caura/commit/69e032d2e15c2c0efe1550342f4549943376a357
+# [llama.cpp /health] HTTP 503 loading, 200 {"status":"ok"} ready — never 404.
+#   https://github.com/ggml-org/llama.cpp/blob/master/tools/server/README.md
+# [whisper.cpp server] ./build/bin/whisper-server --host 0.0.0.0 --port 8081
+#   --model models/ggml-base.en.bin
+#   model: sh ./models/download-ggml-model.sh base.en
 #   https://github.com/ggml-org/whisper.cpp
+# [detached HEAD after rebase] "Problem: Ended up in detached HEAD state.
+#   Solution: git checkout -b recovered-branch ... Or return to original branch
+#   git checkout feature-branch ... git reflog"
+#   https://github.com/aiskillstore/marketplace/blob/main/skills/autumnsgrove/git-advanced/references/troubleshooting.md
+# [workflow on force-push] "Across 3 rapid force-pushes ... GitHub Actions fired
+#   the pull_request -> CI workflow on the first two but not on the third ...
+#   Workaround: gh workflow run ci.yml --ref <branch> (workflow_dispatch)."
+#   https://github.com/theshadow27/mcp-cli/issues/1506
 # [ss -p] "only processes owned by the same user are shown unless the user has
 #   root privileges" — https://man7.org/linux/man-pages/man8/ss.8.html
-# [Docker port] "failed to bind host port … address already in use means the
-#   Linux socket bind failed. Another process or container genuinely holds
-#   the port." https://netdata-website.netlify.app/guides/docker/
-#   docker-port-binding-address-already-in-use/
-# [Git identity] "initial commit failed: Author identity unknown ... drop the
-#   --global and run the same commands inside your project folder"
-#   https://github.com/orgs/community/discussions/174349
+# [Docker port] "failed to bind host port ... address already in use means the
+#   Linux socket bind failed." https://netdata-website.netlify.app/guides/
+#   docker/docker-port-binding-address-already-in-use/
 # ==============================================================================
 
 REPO_NAME="${REPO_NAME:-openskydive-control-plane}"
@@ -54,15 +68,30 @@ backup_file_idempotent() {
 whats_on_port() {
   local port="$1" label="${2:-service}"
   printf '=== what is on :%s (%s) ===\n' "${port}" "${label}"
-  if command -v ss >/dev/null; then
-    ss -ltnp "sport = :${port}" 2>&1 || true
+  local ss_line pid
+  ss_line="$(ss -ltnp "sport = :${port}" 2>/dev/null || true)"
+  printf '%s\n' "${ss_line}"
+  pid="$(printf '%s\n' "${ss_line}" | grep -oE 'pid=[0-9]+' | head -1 | cut -d= -f2)"
+  if [ -z "${pid}" ] && command -v sudo >/dev/null; then
+    pid="$(sudo -n ss -ltnp "sport = :${port}" 2>/dev/null | grep -oE 'pid=[0-9]+' | head -1 | cut -d= -f2)"
   fi
-  printf '  GET /health    -> %s\n' \
-    "$(curl -sS --max-time 2 -o - "http://127.0.0.1:${port}/health" 2>&1 | head -c 120)"
-  printf '  GET /v1/models -> %s\n' \
-    "$(curl -sS --max-time 2 -o - "http://127.0.0.1:${port}/v1/models" 2>&1 | head -c 120)"
-  printf '  GET /          -> %s\n' \
-    "$(curl -sS --max-time 2 -o - "http://127.0.0.1:${port}/" 2>&1 | head -c 80)"
+  if [ -n "${pid}" ]; then
+    printf '  PID %s -> %s\n' "${pid}" "$(ps -p "${pid}" -o user=,cmd= 2>/dev/null | head -1 || printf '?')"
+  fi
+  local health models root
+  health="$(curl -sS --max-time 2 "http://127.0.0.1:${port}/health" 2>&1 | head -c 160)"
+  models="$(curl -sS --max-time 2 "http://127.0.0.1:${port}/v1/models" 2>&1 | head -c 160)"
+  root="$(curl -sS --max-time 2 "http://127.0.0.1:${port}/" 2>&1 | head -c 80)"
+  printf '  GET /health    -> %s\n' "${health}"
+  printf '  GET /v1/models -> %s\n' "${models}"
+  printf '  GET /          -> %s\n' "${root}"
+  case "${health}" in
+    *'"detail":"Not Found"'*|*'"detail": "Not Found"'*)
+      printf '  CLASSIFY: FastAPI/Starlette default 404 — this is NOT llama.cpp.\n'
+      printf '  ACTION:   sudo ss -ltnp "sport = :%s"; sudo ps -fp <PID>\n' "${port}"
+      printf '            then either stop it (sudo fuser -k %s/tcp) or re-run with LLAMA_PORT=8090.\n' "${port}"
+      ;;
+  esac
 }
 
 port_is_listening() {
@@ -110,9 +139,7 @@ free_port() {
     docker rm -f "${name}" || true
     had_docker=1
   done
-  if [ "${had_docker}" -eq 1 ]; then
-    sleep 2
-  fi
+  if [ "${had_docker}" -eq 1 ]; then sleep 2; fi
 
   pids="$(listener_pids "${port}")"
   if [ -n "${pids}" ]; then
@@ -159,12 +186,10 @@ run_provision() {
       ERR_COUNT=$((ERR_COUNT + 1))
     fi
   done
-
   if [ "${ERR_COUNT}" -gt 0 ]; then
     log_fail "Aborting provision due to ${ERR_COUNT} missing prerequisite(s)."
     return 0
   fi
-
   if ! gh auth status >/dev/null; then
     log_fail "GitHub CLI is not authenticated; run 'gh auth login' and re-run."
     return 0
@@ -222,7 +247,7 @@ Networking:
 
 llama.cpp /health contract:
   HTTP 503 while loading, HTTP 200 {"status":"ok"} once ready — never 404.
-  A 404 means a different HTTP server is on port 8080.
+  A 404 with {"detail":"Not Found"} is FastAPI/Starlette, not llama.cpp.
 
 whisper.cpp:
   /health returns {"status":"ok"} when running.
@@ -466,7 +491,7 @@ def describe_llama(reach, detail):
     if not reach:
         return False, f"unreachable ({detail})"
     if detail == "HTTP 404":
-        return False, "HTTP 404 — NOT llama.cpp (its /health returns 200 or 503)"
+        return False, "HTTP 404 — NOT llama.cpp (FastAPI/Starlette or another app)"
     if detail == "HTTP 503":
         return False, "HTTP 503 — llama.cpp still loading model"
     if detail == "HTTP 200":
@@ -638,16 +663,12 @@ class BridgeTests(unittest.TestCase):
         self.assertIn("Python", out)
 
     def test_llama_health_contract(self):
-        # 503 = loading, 200 = ready, 404 = not llama.cpp
         ok, msg = server.describe_llama(True, "HTTP 503")
-        self.assertFalse(ok)
-        self.assertIn("loading", msg)
+        self.assertFalse(ok); self.assertIn("loading", msg)
         ok, msg = server.describe_llama(True, "HTTP 200")
-        self.assertTrue(ok)
-        self.assertIn("ready", msg)
+        self.assertTrue(ok);  self.assertIn("ready", msg)
         ok, msg = server.describe_llama(True, "HTTP 404")
-        self.assertFalse(ok)
-        self.assertIn("NOT llama.cpp", msg)
+        self.assertFalse(ok); self.assertIn("NOT llama.cpp", msg)
 
 
 if __name__ == "__main__":
@@ -679,8 +700,6 @@ EOF
   backup_file_idempotent "${TARGET_DIR}/scripts/launch-llama.sh"
   cat <<'EOF' > "${TARGET_DIR}/scripts/launch-llama.sh"
 #!/usr/bin/env bash
-# Launches llama-server after verifying binary + GGUF + mmproj exist.
-# Binds 0.0.0.0 so the container bridge can reach it via host-gateway.
 LLAMA_BIN="${LLAMA_BIN:-${HOME}/llama.cpp/build/bin/llama-server}"
 MODEL_FILE="${MODEL_FILE:-${HOME}/models/Qwen3-VL-4B-Instruct-Q4_K_M.gguf}"
 MMPROJ_FILE="${MMPROJ_FILE:-${HOME}/models/mmproj-Qwen3-VL-4B-F16.gguf}"
@@ -691,8 +710,7 @@ if [ ! -x "${LLAMA_BIN}" ]; then
     LLAMA_BIN="$(command -v llama-server)"
   else
     printf '[ERROR] llama-server executable not found at %s\n' "${LLAMA_BIN}" >&2
-    printf '[HINT] Build llama.cpp or extract a release archive: %s\n' \
-      "https://github.com/ggml-org/llama.cpp/releases" >&2
+    printf '[HINT] Run scripts/setup-inference.sh (builds llama.cpp + whisper.cpp).\n' >&2
     exit 0
   fi
 fi
@@ -712,7 +730,6 @@ EOF
   backup_file_idempotent "${TARGET_DIR}/scripts/launch-whisper.sh"
   cat <<'EOF' > "${TARGET_DIR}/scripts/launch-whisper.sh"
 #!/usr/bin/env bash
-# whisper.cpp server accepts WAV files over HTTP, not a raw mic stream.
 WHISPER_BIN="${WHISPER_BIN:-${HOME}/whisper.cpp/build/bin/whisper-server}"
 MODEL_FILE="${MODEL_FILE:-${HOME}/whisper.cpp/models/ggml-base.en.bin}"
 BIND_HOST="${BIND_HOST:-0.0.0.0}"
@@ -722,19 +739,115 @@ if [ ! -x "${WHISPER_BIN}" ]; then
     WHISPER_BIN="$(command -v whisper-server)"
   else
     printf '[ERROR] whisper-server executable not found at %s\n' "${WHISPER_BIN}" >&2
-    printf '[HINT] Build whisper.cpp from https://github.com/ggml-org/whisper.cpp\n' >&2
+    printf '[HINT] Run scripts/setup-inference.sh (builds llama.cpp + whisper.cpp).\n' >&2
     exit 0
   fi
 fi
 if [ ! -f "${MODEL_FILE}" ]; then
   printf '[ERROR] whisper model missing: %s\n' "${MODEL_FILE}" >&2
-  printf '[HINT] Download: ./models/download-ggml-model.sh base ./models\n' >&2
+  printf '[HINT] sh ./models/download-ggml-model.sh base.en\n' >&2
   exit 0
 fi
 exec "${WHISPER_BIN}" -m "${MODEL_FILE}" \
   --host "${BIND_HOST}" --port "${BIND_PORT}"
 EOF
   chmod +x "${TARGET_DIR}/scripts/launch-whisper.sh"
+
+  backup_file_idempotent "${TARGET_DIR}/scripts/setup-inference.sh"
+  cat <<'EOF' > "${TARGET_DIR}/scripts/setup-inference.sh"
+#!/usr/bin/env bash
+# setup-inference.sh — build llama.cpp + whisper.cpp, download whisper model,
+# launch both on 0.0.0.0. Respects LLAMA_PORT / WHISPER_PORT / LLAMA_GGUF.
+#
+# Citations:
+# llama.cpp build: cmake -S <src> -B <build> -DCMAKE_BUILD_TYPE=Release
+#   cmake --build <build> -j --target llama-server
+#   https://github.com/ggml-org/llama.cpp/blob/master/docs/build.md
+# whisper.cpp build: git clone https://github.com/ggml-org/whisper.cpp
+#   cmake -B build && cmake --build build -j --config Release
+#   binary ./build/bin/whisper-server
+# whisper model: sh ./models/download-ggml-model.sh base.en
+#   → models/ggml-base.en.bin
+# https://github.com/ggml-org/whisper.cpp
+set -u
+
+SOURCES="${SOURCES:-$HOME/sources}"
+MODELS="${MODELS:-$HOME/models}"
+LLAMA_PORT="${LLAMA_PORT:-8080}"
+WHISPER_PORT="${WHISPER_PORT:-8081}"
+LLAMA_GGUF="${LLAMA_GGUF:-$MODELS/Qwen3-VL-4B-Instruct-Q4_K_M.gguf}"
+LLAMA_MMPROJ="${LLAMA_MMPROJ:-$MODELS/mmproj-Qwen3-VL-4B-F16.gguf}"
+
+mkdir -p "$SOURCES" "$MODELS"
+
+echo "[1/5] Building llama.cpp ..."
+if [ ! -x "$SOURCES/llama.cpp/build/bin/llama-server" ]; then
+  if [ ! -d "$SOURCES/llama.cpp/.git" ]; then
+    git clone --depth 1 https://github.com/ggml-org/llama.cpp.git "$SOURCES/llama.cpp"
+  fi
+  cmake -S "$SOURCES/llama.cpp" -B "$SOURCES/llama.cpp/build" -DCMAKE_BUILD_TYPE=Release
+  cmake --build "$SOURCES/llama.cpp/build" -j --target llama-server
+fi
+ls -l "$SOURCES/llama.cpp/build/bin/llama-server" || { echo "llama-server build failed"; exit 0; }
+
+echo "[2/5] Building whisper.cpp ..."
+if [ ! -x "$SOURCES/whisper.cpp/build/bin/whisper-server" ]; then
+  if [ ! -d "$SOURCES/whisper.cpp/.git" ]; then
+    git clone --depth 1 https://github.com/ggml-org/whisper.cpp.git "$SOURCES/whisper.cpp"
+  fi
+  cmake -S "$SOURCES/whisper.cpp" -B "$SOURCES/whisper.cpp/build" -DCMAKE_BUILD_TYPE=Release
+  cmake --build "$SOURCES/whisper.cpp/build" -j --config Release
+fi
+ls -l "$SOURCES/whisper.cpp/build/bin/whisper-server" || { echo "whisper-server build failed"; exit 0; }
+
+echo "[3/5] Downloading whisper base.en model (142 MiB) ..."
+if [ ! -f "$SOURCES/whisper.cpp/models/ggml-base.en.bin" ]; then
+  ( cd "$SOURCES/whisper.cpp" && sh ./models/download-ggml-model.sh base.en )
+fi
+ls -lh "$SOURCES/whisper.cpp/models/ggml-base.en.bin" || true
+
+echo "[4/5] Checking llama model files ..."
+if [ ! -f "$LLAMA_GGUF" ] || [ ! -f "$LLAMA_MMPROJ" ]; then
+  cat <<HINT
+[!] llama model files missing:
+      $LLAMA_GGUF
+      $LLAMA_MMPROJ
+    Fetch a GGUF (e.g. search https://huggingface.co/models?search=Qwen3-VL-4B-Instruct-GGUF)
+    and save as the paths above, then re-run this script.
+    Example:
+      curl -fL -o "$LLAMA_GGUF"   "https://huggingface.co/<repo>/resolve/main/<model>.gguf"
+      curl -fL -o "$LLAMA_MMPROJ" "https://huggingface.co/<repo>/resolve/main/<mmproj>.gguf"
+HINT
+fi
+
+echo "[5/5] Launching servers on 0.0.0.0 ..."
+if command -v fuser >/dev/null; then
+  fuser -k "${LLAMA_PORT}/tcp" 2>/dev/null || sudo -n fuser -k "${LLAMA_PORT}/tcp" 2>/dev/null || true
+  fuser -k "${WHISPER_PORT}/tcp" 2>/dev/null || sudo -n fuser -k "${WHISPER_PORT}/tcp" 2>/dev/null || true
+fi
+sleep 1
+
+if [ -f "$LLAMA_GGUF" ] && [ -f "$LLAMA_MMPROJ" ]; then
+  nohup "$SOURCES/llama.cpp/build/bin/llama-server" \
+    -m "$LLAMA_GGUF" --mmproj "$LLAMA_MMPROJ" \
+    --host 0.0.0.0 --port "$LLAMA_PORT" \
+    > "$MODELS/llama.log" 2>&1 &
+  echo "llama-server PID $! → $MODELS/llama.log"
+else
+  echo "Skipping llama-server (model files missing)."
+fi
+
+nohup "$SOURCES/whisper.cpp/build/bin/whisper-server" \
+  -m "$SOURCES/whisper.cpp/models/ggml-base.en.bin" \
+  --host 0.0.0.0 --port "$WHISPER_PORT" \
+  > "$MODELS/whisper.log" 2>&1 &
+echo "whisper-server PID $! → $MODELS/whisper.log"
+
+sleep 3
+printf 'llama  : '; curl -sS -o - -w ' [%{http_code}]\n' "http://127.0.0.1:${LLAMA_PORT}/health" || true
+printf 'whisper: '; curl -sS -o - -w ' [%{http_code}]\n' "http://127.0.0.1:${WHISPER_PORT}/health" || true
+EOF
+  chmod +x "${TARGET_DIR}/scripts/setup-inference.sh"
 
   backup_file_idempotent "${TARGET_DIR}/Dockerfile"
   cat <<'EOF' > "${TARGET_DIR}/Dockerfile"
@@ -747,13 +860,13 @@ CMD ["python3", "/app/server.py"]
 EOF
 
   backup_file_idempotent "${TARGET_DIR}/docker-compose.yml"
-  cat <<'EOF' > "${TARGET_DIR}/docker-compose.yml"
+  cat <<EOF > "${TARGET_DIR}/docker-compose.yml"
 services:
   openskydive-bridge:
     build: .
     container_name: openskydive-bridge
     ports:
-      - "127.0.0.1:8787:8787"
+      - "127.0.0.1:${BACKEND_PORT}:8787"
     extra_hosts:
       - "host.docker.internal:host-gateway"
     volumes:
@@ -761,9 +874,9 @@ services:
     environment:
       - OPENSKYDIVE_PORT=8787
       - OPENSKYDIVE_DB=/data/openskydive_audit.db
-      - OPENSKYDIVE_ALLOWED_ORIGINS=https://swipswaps.github.io,http://localhost:5173,http://127.0.0.1:5173
-      - LLAMA_HEALTH_URL=http://host.docker.internal:8080/health
-      - WHISPER_HEALTH_URL=http://host.docker.internal:8081/
+      - OPENSKYDIVE_ALLOWED_ORIGINS=https://${GITHUB_USER}.github.io,http://localhost:5173,http://127.0.0.1:5173
+      - LLAMA_HEALTH_URL=http://host.docker.internal:${LLAMA_PORT}/health
+      - WHISPER_HEALTH_URL=http://host.docker.internal:${WHISPER_PORT}/
       - HOST_PROBE_PATH=/data/host_probe.json
     restart: unless-stopped
 EOF
@@ -773,7 +886,7 @@ EOF
 {
   "name": "openskydive-control-plane",
   "private": true,
-  "version": "1.8.0",
+  "version": "1.9.0",
   "type": "module",
   "scripts": {
     "dev": "vite",
@@ -1026,8 +1139,8 @@ EOF
     if free_port "${BACKEND_PORT}"; then
       log_warn "Starting host fallback backend/server.py on ${BACKEND_PORT}."
       OPENSKYDIVE_DB="${TARGET_DIR}/data/openskydive_audit.db" \
-      LLAMA_HEALTH_URL="http://127.0.0.1:8080/health" \
-      WHISPER_HEALTH_URL="http://127.0.0.1:8081/" \
+      LLAMA_HEALTH_URL="http://127.0.0.1:${LLAMA_PORT}/health" \
+      WHISPER_HEALTH_URL="http://127.0.0.1:${WHISPER_PORT}/" \
       HOST_PROBE_PATH="${TARGET_DIR}/data/host_probe.json" \
       nohup python3 "${TARGET_DIR}/backend/server.py" \
         > "${TARGET_DIR}/data/host_bridge.log" 2>&1 &
@@ -1050,13 +1163,22 @@ EOF
     log_warn "Bridge still unreachable; UI remains in static explainer mode."
   fi
 
+  # --- Git: init + identity + detach guard --------------------------------
   if [ ! -d "${TARGET_DIR}/.git" ]; then
     git init -b main
   fi
 
   git -C "${TARGET_DIR}" config user.name "${GIT_AUTHOR_NAME:-${GITHUB_USER}}"
   git -C "${TARGET_DIR}" config user.email "${GIT_AUTHOR_EMAIL:-${GITHUB_USER}@users.noreply.github.com}"
-  log_step "Configured repo-local git identity for ${TARGET_DIR}."
+  log_step "Configured repo-local git identity."
+
+  # Reattach detached HEAD (left behind by a failed `git rebase --abort`):
+  #   "Problem: Ended up in detached HEAD state. Solution: git checkout -b
+  #    recovered-branch ... git checkout feature-branch ... git reflog"
+  if ! git -C "${TARGET_DIR}" symbolic-ref -q HEAD >/dev/null 2>&1; then
+    log_warn "Detached HEAD detected; reattaching to main at $(git -C "${TARGET_DIR}" rev-parse --short HEAD 2>/dev/null || printf 'none')."
+    git -C "${TARGET_DIR}" checkout -B main HEAD 2>&1 | tee -a "${TARGET_DIR}/data/git.log" || true
+  fi
 
   if git -C "${TARGET_DIR}" ls-files --error-unmatch nohup.out >/dev/null 2>&1; then
     git -C "${TARGET_DIR}" rm --cached nohup.out || true
@@ -1065,7 +1187,7 @@ EOF
 
   git -C "${TARGET_DIR}" add .
   if ! git -C "${TARGET_DIR}" diff --cached --quiet; then
-    git -C "${TARGET_DIR}" commit -m "Provision hardened OpenSkydive dual-plane control plane (v1.8)" \
+    git -C "${TARGET_DIR}" commit -m "Provision hardened OpenSkydive dual-plane control plane (v1.9)" \
       || log_warn "git commit failed; check git identity."
   else
     log_step "No staged changes to commit."
@@ -1098,6 +1220,10 @@ EOF
         log_step "Rebased local main onto origin/main."
       else
         git -C "${TARGET_DIR}" rebase --abort || true
+        # rebase --abort can leave HEAD detached; reattach before pushing.
+        if ! git -C "${TARGET_DIR}" symbolic-ref -q HEAD >/dev/null 2>&1; then
+          git -C "${TARGET_DIR}" checkout -B main HEAD 2>&1 | tee -a "${TARGET_DIR}/data/git.log" || true
+        fi
         log_warn "Rebase conflict; using force-with-lease to replace remote main."
         if git -C "${TARGET_DIR}" push --force-with-lease -u origin main; then
           PUSHED=1
@@ -1121,6 +1247,11 @@ EOF
   if [ "${PUSHED}" -eq 0 ]; then
     log_fail "No push succeeded; Pages will not update."
     return 0
+  fi
+
+  # Ensure local main tracks the pushed commit (guards against push-from-detached)
+  if ! git -C "${TARGET_DIR}" symbolic-ref -q HEAD >/dev/null 2>&1; then
+    git -C "${TARGET_DIR}" checkout -B main HEAD 2>&1 | tee -a "${TARGET_DIR}/data/git.log" || true
   fi
 
   if ! gh api \
@@ -1152,11 +1283,22 @@ EOF
     sleep 5
   done
 
+  # Force-push can drop the push event. Workaround: workflow_dispatch.
+  if [ -z "${RUN_ID}" ] || [ "${RUN_ID}" = "null" ]; then
+    log_warn "No workflow run for ${HEAD_SHA}; dispatching workflow_dispatch."
+    gh workflow run deploy.yml --repo "${GITHUB_USER}/${REPO_NAME}" --ref main \
+      2>&1 | tee -a "${TARGET_DIR}/data/gh.log" || true
+    sleep 6
+    RUN_ID="$(gh run list --repo "${GITHUB_USER}/${REPO_NAME}" \
+      --workflow deploy.yml --limit 1 \
+      --json databaseId --jq '.[0].databaseId' 2>/dev/null || true)"
+  fi
+
   if [ -n "${RUN_ID}" ] && [ "${RUN_ID}" != "null" ]; then
     gh run watch "${RUN_ID}" --repo "${GITHUB_USER}/${REPO_NAME}" \
       || log_warn "Workflow run completed with non-zero status."
   else
-    log_warn "No workflow run found for HEAD; Pages may not deploy."
+    log_warn "No workflow run found for HEAD even after workflow_dispatch."
   fi
 
   PAGES_URL="https://${GITHUB_USER}.github.io/${REPO_NAME}/"

@@ -15,7 +15,7 @@ Networking:
 
 llama.cpp /health contract:
   HTTP 503 while loading, HTTP 200 {"status":"ok"} once ready — never 404.
-  A 404 means a different HTTP server is on port 8080.
+  A 404 with {"detail":"Not Found"} is FastAPI/Starlette, not llama.cpp.
 
 whisper.cpp:
   /health returns {"status":"ok"} when running.

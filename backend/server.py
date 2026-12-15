@@ -222,7 +222,7 @@ def describe_llama(reach, detail):
     if not reach:
         return False, f"unreachable ({detail})"
     if detail == "HTTP 404":
-        return False, "HTTP 404 — NOT llama.cpp (its /health returns 200 or 503)"
+        return False, "HTTP 404 — NOT llama.cpp (FastAPI/Starlette or another app)"
     if detail == "HTTP 503":
         return False, "HTTP 503 — llama.cpp still loading model"
     if detail == "HTTP 200":
