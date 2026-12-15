@@ -1,11 +1,9 @@
 node_modules/
-package-lock.json
 dist/
+data/
+*.bak.*
 __pycache__/
 *.pyc
-*.pyo
-*.bak.*
-data/*.db
-data/*.db-wal
-data/*.db-shm
 .env
+nohup.out
+*.log

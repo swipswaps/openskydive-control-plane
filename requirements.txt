@@ -1,3 +1,2 @@
-# Python standard library only (http.server, sqlite3, subprocess, urllib, unittest).
-# Optional local test runner:
-# pytest>=8.0.0
+# Runtime: Python 3 standard library only.
+# Optional: pytest>=8.0.0

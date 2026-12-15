@@ -1,5 +1,13 @@
 #!/usr/bin/env python3
-"""Local bridge for OpenSkydive using SQLite WAL + FTS5 and subprocess.Popen."""
+"""
+OpenSkydive local control bridge.
+
+- subprocess.Popen only; timeout kills and reaps the child.
+- SQLite WAL + busy_timeout; FTS5 external-content triggers.
+- Host X11/AT-SPI capability read from host_probe.json.
+- CORS allows Pages origin + Private Network Access preflight.
+- Distinguishes llama.cpp /health 503 loading vs 200 ready vs 404 not-llama.
+"""
 
 import datetime
 import http.server
@@ -9,6 +17,7 @@ import re
 import shutil
 import sqlite3
 import subprocess
+import urllib.error
 import urllib.parse
 import urllib.request
 
@@ -18,10 +27,22 @@ DB_PATH = os.environ.get("OPENSKYDIVE_DB", "/data/openskydive_audit.db")
 LLAMA_HEALTH_URL = os.environ.get(
     "LLAMA_HEALTH_URL", "http://host.docker.internal:8080/health"
 )
-ALLOWED_ORIGIN = os.environ.get("OPENSKYDIVE_ORIGIN", "https://swipswaps.github.io")
+WHISPER_HEALTH_URL = os.environ.get(
+    "WHISPER_HEALTH_URL", "http://host.docker.internal:8081/"
+)
+HOST_PROBE_PATH = os.environ.get("HOST_PROBE_PATH", "/data/host_probe.json")
+ALLOWED_ORIGINS = [
+    o.strip()
+    for o in os.environ.get(
+        "OPENSKYDIVE_ALLOWED_ORIGINS",
+        "https://swipswaps.github.io,http://localhost:5173,http://127.0.0.1:5173",
+    ).split(",")
+    if o.strip()
+]
 
 DESTRUCTIVE_VERBS = {
-    "rm", "delete", "erase", "format", "send", "submit", "pay", "transfer", "drop"
+    "rm", "delete", "erase", "format", "send", "submit",
+    "pay", "transfer", "drop",
 }
 
 
@@ -34,8 +55,7 @@ def open_db(db_path=None):
     conn.execute("PRAGMA journal_mode=WAL;")
     conn.execute("PRAGMA busy_timeout=15000;")
     conn.execute("PRAGMA synchronous=NORMAL;")
-    conn.execute(
-        """
+    conn.execute("""
         CREATE TABLE IF NOT EXISTS audit_log (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             ts TEXT NOT NULL,
@@ -43,40 +63,31 @@ def open_db(db_path=None):
             detail TEXT NOT NULL,
             verdict TEXT NOT NULL
         );
-        """
-    )
-    conn.execute(
-        """
+    """)
+    conn.execute("""
         CREATE VIRTUAL TABLE IF NOT EXISTS audit_fts
         USING fts5(category, detail, verdict, content='audit_log', content_rowid='id');
-        """
-    )
-    conn.execute(
-        """
+    """)
+    conn.execute("""
         CREATE TRIGGER IF NOT EXISTS audit_log_ai AFTER INSERT ON audit_log BEGIN
             INSERT INTO audit_fts(rowid, category, detail, verdict)
             VALUES (new.id, new.category, new.detail, new.verdict);
         END;
-        """
-    )
-    conn.execute(
-        """
+    """)
+    conn.execute("""
         CREATE TRIGGER IF NOT EXISTS audit_log_ad AFTER DELETE ON audit_log BEGIN
             INSERT INTO audit_fts(audit_fts, rowid, category, detail, verdict)
             VALUES ('delete', old.id, old.category, old.detail, old.verdict);
         END;
-        """
-    )
-    conn.execute(
-        """
+    """)
+    conn.execute("""
         CREATE TRIGGER IF NOT EXISTS audit_log_au AFTER UPDATE ON audit_log BEGIN
             INSERT INTO audit_fts(audit_fts, rowid, category, detail, verdict)
             VALUES ('delete', old.id, old.category, old.detail, old.verdict);
             INSERT INTO audit_fts(rowid, category, detail, verdict)
             VALUES (new.id, new.category, new.detail, new.verdict);
         END;
-        """
-    )
+    """)
     conn.commit()
     return conn
 
@@ -195,54 +206,96 @@ def popen_probe(args, timeout_s=2.5):
         return -1, "", str(exc)
 
 
-def http_up(url):
+def http_probe(url):
     try:
         req = urllib.request.Request(url, method="GET")
         with urllib.request.urlopen(req, timeout=1.5) as resp:
-            return 200 <= resp.status < 300, f"HTTP {resp.status}"
+            return True, f"HTTP {resp.status}"
+    except urllib.error.HTTPError as exc:
+        return True, f"HTTP {exc.code}"
     except Exception as exc:
         return False, str(exc)
 
 
-def collect_health(llama_url=None):
-    target_url = llama_url or LLAMA_HEALTH_URL
-    llama_ok, llama_info = http_up(target_url)
-    xdotool_bin = shutil.which("xdotool")
-    rc_py, out_py, err_py = popen_probe(["python3", "--version"], timeout_s=2.0)
+def describe_llama(reach, detail):
+    """Interpret llama.cpp /health per official contract: 503 loading, 200 ready."""
+    if not reach:
+        return False, f"unreachable ({detail})"
+    if detail == "HTTP 404":
+        return False, "HTTP 404 — NOT llama.cpp (its /health returns 200 or 503)"
+    if detail == "HTTP 503":
+        return False, "HTTP 503 — llama.cpp still loading model"
+    if detail == "HTTP 200":
+        return True, "HTTP 200 — llama.cpp ready"
+    if detail.startswith("HTTP 2"):
+        return True, detail
+    return False, detail
+
+
+def load_host_probe():
+    try:
+        with open(HOST_PROBE_PATH, "r", encoding="utf-8") as handle:
+            return json.load(handle)
+    except Exception:
+        return {}
+
+
+def collect_health():
+    llama_reach, llama_detail = http_probe(LLAMA_HEALTH_URL)
+    llama_ok, llama_display = describe_llama(llama_reach, llama_detail)
+
+    whisper_reach, whisper_detail = http_probe(WHISPER_HEALTH_URL)
+    if not whisper_reach:
+        whisper_display = f"unreachable ({whisper_detail})"
+    elif whisper_detail.startswith("HTTP 2"):
+        whisper_display = f"HTTP {whisper_detail.split()[-1]} — whisper.cpp ready"
+    else:
+        whisper_display = whisper_detail
+
+    host_probe = load_host_probe()
+    xdotool_path = host_probe.get("xdotool_path") or shutil.which("xdotool")
+    wmctrl_path = host_probe.get("wmctrl_path") or shutil.which("wmctrl")
+    atspi_ok = bool(host_probe.get("atspi_ok"))
+    display = host_probe.get("display") or os.environ.get("DISPLAY", "")
+
     return {
         "service": "openskydive-bridge",
         "ok": True,
         "ts": datetime.datetime.now(datetime.timezone.utc).isoformat(),
         "subsystems": [
-            {
-                "id": "llama_server",
-                "scope": "host_or_network",
-                "active": llama_ok,
-                "detail": llama_info,
-                "endpoint": target_url,
-            },
-            {
-                "id": "xdotool_cli",
-                "scope": "local_namespace",
-                "active": bool(xdotool_bin),
-                "detail": xdotool_bin or "not found in runtime namespace",
-            },
-            {
-                "id": "python_runtime",
-                "scope": "local_namespace",
-                "active": rc_py == 0,
-                "detail": out_py if rc_py == 0 else err_py,
-            },
+            {"id": "llama_server", "scope": "host_or_network", "active": llama_ok,
+             "detail": llama_display, "endpoint": LLAMA_HEALTH_URL},
+            {"id": "whisper_server", "scope": "host_or_network", "active": whisper_reach,
+             "detail": whisper_display, "endpoint": WHISPER_HEALTH_URL},
+            {"id": "xdotool", "scope": "host_probe", "active": bool(xdotool_path),
+             "detail": xdotool_path or "xdotool not found on host probe"},
+            {"id": "wmctrl", "scope": "host_probe", "active": bool(wmctrl_path),
+             "detail": wmctrl_path or "wmctrl not found on host probe"},
+            {"id": "atspi2", "scope": "host_probe", "active": atspi_ok,
+             "detail": f"DISPLAY={display}; pyatspi import {'ok' if atspi_ok else 'failed'}"},
+            {"id": "python_runtime", "scope": "local_namespace", "active": True,
+             "detail": "stdlib bridge runtime"},
         ],
     }
 
 
 class BridgeHandler(http.server.BaseHTTPRequestHandler):
+    def _cors_origin(self):
+        origin = self.headers.get("Origin", "")
+        if origin in ALLOWED_ORIGINS:
+            return origin
+        return None
+
     def _send(self, code, payload):
         self.send_response(code)
         self.send_header("Content-Type", "application/json")
-        self.send_header("Access-Control-Allow-Origin", ALLOWED_ORIGIN)
-        self.send_header("Vary", "Origin")
+        self.send_header("Cache-Control", "no-store")
+        origin = self._cors_origin()
+        if origin:
+            self.send_header("Access-Control-Allow-Origin", origin)
+            self.send_header("Vary", "Origin")
+        if self.headers.get("Access-Control-Request-Private-Network") == "true":
+            self.send_header("Access-Control-Allow-Private-Network", "true")
         self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
         self.send_header("Access-Control-Allow-Headers", "Content-Type")
         self.end_headers()
@@ -273,12 +326,10 @@ class BridgeHandler(http.server.BaseHTTPRequestHandler):
             data = json.loads(raw)
         except Exception:
             data = {}
-
         if parsed.path == "/api/dry-run-gate":
             result = evaluate_dry_run_gate(data.get("verb", ""), data.get("target", ""))
             self._send(200, result)
             return
-
         self._send(404, {"error": "not_found"})
 
     def log_message(self, fmt, *args):
