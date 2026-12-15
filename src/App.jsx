@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useState } from 'react';
 
-const BRIDGE_BASE = 'http://127.0.0.1:8787';
+const BRIDGE_BASE = 'http://127.0.0.1:18787';
 
 export default function App() {
   const [online, setOnline] = useState(false);
@@ -64,7 +64,7 @@ export default function App() {
   return (
     <main style={{ maxWidth: 960, margin: '24px auto', padding: '0 16px', fontFamily: 'sans-serif' }}>
       <h1>OpenSkydive Control Plane</h1>
-      <p>Bridge status: <strong>{online ? 'ONLINE (127.0.0.1:8787)' : 'OFFLINE'}</strong></p>
+      <p>Bridge status: <strong>{online ? 'ONLINE (127.0.0.1:18787)' : 'OFFLINE'}</strong></p>
 
       <section>
         <h2>Subsystems</h2>
