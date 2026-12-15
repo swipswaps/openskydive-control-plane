@@ -1,0 +1,16 @@
+services:
+  openskydive-bridge:
+    build: .
+    container_name: openskydive-bridge
+    ports:
+      - "127.0.0.1:8787:8787"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    volumes:
+      - ./data:/data
+    environment:
+      - OPENSKYDIVE_PORT=8787
+      - OPENSKYDIVE_DB=/data/openskydive_audit.db
+      - OPENSKYDIVE_ORIGIN=https://swipswaps.github.io
+      - LLAMA_HEALTH_URL=http://host.docker.internal:8080/health
+    restart: unless-stopped
